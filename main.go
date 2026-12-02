@@ -2,8 +2,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,16 +18,23 @@ import (
 const usage = `usage:
   mxs bedrock <gamertag>                                       Bedrock player info
   mxs java <account name>                                      Java player info
-  mxs reverse <xuid | hex xuid | java uuid | floodgate uuid>   Bedrock or Java player info`
+  mxs reverse <xuid | hex xuid | java uuid | floodgate uuid>   Bedrock or Java player info
+  mxs login                                                    Sign in to Xbox Live for players GeyserMC has not cached`
 
 var client = &http.Client{Timeout: 10 * time.Second}
 
 func main() {
-	if len(os.Args) != 3 {
+	var out string
+	var err error
+	switch args := os.Args[1:]; {
+	case len(args) == 1 && args[0] == "login":
+		out, err = login(os.Getenv("MXS_CLIENT_ID"))
+	case len(args) == 2:
+		out, err = run(args[0], args[1])
+	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
-	out, err := run(os.Args[1], os.Args[2])
 	if err != nil {
 		prefix := "mxs:"
 		if useColor(os.Stderr) {
@@ -144,29 +153,42 @@ func parseXUID(s string) (uint64, error) {
 	return xuid, nil
 }
 
-// ponytail: GeyserMC API only knows gamertags that have joined a Geyser server; full coverage needs Xbox Live auth.
+// bedrockXUID asks the GeyserMC Global API, which only knows players who have joined a Geyser server,
+// and falls back to Xbox Live for the rest.
 func bedrockXUID(gamertag string) (uint64, error) {
+	what := fmt.Sprintf("bedrock player %q", gamertag)
 	var res struct {
 		XUID uint64 `json:"xuid"`
 	}
-	if err := getJSON("https://api.geysermc.org/v2/xbox/xuid/"+url.PathEscape(gamertag), &res); err != nil {
-		return 0, fmt.Errorf("bedrock player %q: %w", gamertag, err)
+	err := getJSON("https://api.geysermc.org/v2/xbox/xuid/"+url.PathEscape(gamertag), &res)
+	if notCached(err) {
+		_, xuid, err := xboxFallback("gt("+url.PathEscape(gamertag)+")", what)
+		return xuid, err
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", what, err)
 	}
 	if res.XUID == 0 {
-		return 0, fmt.Errorf("bedrock player %q not found", gamertag)
+		return 0, fmt.Errorf("%s not found", what)
 	}
 	return res.XUID, nil
 }
 
 func bedrockGamertag(xuid uint64) (string, error) {
+	what := fmt.Sprintf("bedrock xuid %d", xuid)
 	var res struct {
 		Gamertag string `json:"gamertag"`
 	}
-	if err := getJSON("https://api.geysermc.org/v2/xbox/gamertag/"+strconv.FormatUint(xuid, 10), &res); err != nil {
-		return "", fmt.Errorf("bedrock xuid %d: %w", xuid, err)
+	err := getJSON("https://api.geysermc.org/v2/xbox/gamertag/"+strconv.FormatUint(xuid, 10), &res)
+	if notCached(err) {
+		gamertag, _, err := xboxFallback(fmt.Sprintf("xuid(%d)", xuid), what)
+		return gamertag, err
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", what, err)
 	}
 	if res.Gamertag == "" {
-		return "", fmt.Errorf("bedrock xuid %d not found", xuid)
+		return "", fmt.Errorf("%s not found", what)
 	}
 	return res.Gamertag, nil
 }
@@ -208,24 +230,80 @@ func dashed(h string) string {
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
+// httpError is a non-200 response. GeyserMC uses "message" (503 when the player is not cached),
+// Mojang "errorMessage", Microsoft OAuth "error", and XSTS "XErr".
+type httpError struct {
+	Status       int    `json:"-"`
+	Message      string `json:"message"`
+	ErrorMessage string `json:"errorMessage"`
+	Code         string `json:"error"`
+	XErr         uint64 `json:"XErr"`
+}
+
+func (e *httpError) Error() string {
+	parts := []string{fmt.Sprintf("HTTP %d", e.Status)}
+	for _, p := range []string{e.Message, e.ErrorMessage, e.Code} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if e.XErr != 0 {
+		parts = append(parts, fmt.Sprintf("XErr %d", e.XErr))
+	}
+	return strings.Join(parts, " ")
+}
+
+// notCached reports whether err is GeyserMC's 503 for a player missing from its cache.
+func notCached(err error) bool {
+	var he *httpError
+	return errors.As(err, &he) && he.Status == http.StatusServiceUnavailable
+}
+
 func getJSON(u string, v any) error {
-	resp, err := client.Get(u)
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	return doJSON(req, v)
+}
+
+func postForm(u string, form url.Values, v any) error {
+	req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return doJSON(req, v)
+}
+
+func postJSON(u string, body, v any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	return doJSON(req, v)
+}
+
+func doJSON(req *http.Request, v any) error {
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }() // read-only body: close error carries nothing actionable
-	// Mojang answers not-found with 204/404 and an empty or error body; callers detect the zero value.
+	// Mojang and Xbox answer not-found with 204/404 and an empty or error body; callers detect the zero value.
 	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		// GeyserMC uses "message" (503 when the gamertag is not cached), Mojang uses "errorMessage".
-		var e struct {
-			Message      string `json:"message"`
-			ErrorMessage string `json:"errorMessage"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&e) // best effort: the status code alone is still reported
-		return fmt.Errorf("HTTP %d %s%s", resp.StatusCode, e.Message, e.ErrorMessage)
+		e := &httpError{Status: resp.StatusCode}
+		_ = json.NewDecoder(resp.Body).Decode(e) // best effort: the status code alone is still reported
+		return e
 	}
 	return json.NewDecoder(resp.Body).Decode(v)
 }
