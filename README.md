@@ -50,11 +50,11 @@ UUID: 069a79f4-44e9-4726-a5be-fca90e38aaf5
 | Edition | API |
 |---|---|
 | Java | [Mojang API](https://api.mojang.com) / session server |
-| Bedrock | [GeyserMC Global API](https://api.geysermc.org/v2/docs) |
+| Bedrock | [GeyserMC Global API](https://api.geysermc.org/v2/docs), then [PlayerDB](https://playerdb.co) for players GeyserMC has not cached |
 
 ## Notes
 
-- Bedrock lookups only work for players cached by GeyserMC, i.e. players who have joined a Geyser server at least once. Others return `HTTP 503 Unable to find user in our cache`.
+- GeyserMC only knows players who have joined a Geyser server at least once. For other players mxs asks PlayerDB, a third-party service that queries Xbox Live and needs no account or token. When Xbox Live rate-limits PlayerDB, the lookup fails with `playerdb: HTTP 429 Xbox Live API rate limit exceeded.`; retry after a short wait. The CLI sends `User-Agent: mxs (+https://github.com/jedipunkz/mxs)`, as PlayerDB asks.
 - A Floodgate UUID is derived from the XUID as `new UUID(0, xuid)`, so it always starts with `00000000-0000-0000-`. Players with linked Java accounts appear on Floodgate servers with their Java UUID instead; use `mxs reverse` for those.
 - Output is colored with the Tokyo Night palette (each field in its own color, a darker shade for the label and bold for the value, red `mxs:` error prefix; requires a truecolor terminal) only when writing to a terminal. Set `NO_COLOR=1` or `TERM=dumb` to disable it.
 
