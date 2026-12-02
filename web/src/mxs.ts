@@ -4,9 +4,11 @@ export type Line = [label: string, value: string];
 type Fetch = (url: string) => Promise<Response>;
 
 // Mojang paths are proxied same-origin (vercel.json / astro.config.mjs); GeyserMC allows CORS.
+// XBOX is the Vercel Function in ../api/xbox.ts; `astro dev` does not serve it (use `vercel dev`).
 const MOJANG_API = "/mojang/api";
 const MOJANG_SESSION = "/mojang/session";
 const GEYSER = "https://api.geysermc.org/v2/xbox";
+const XBOX = "/api/xbox";
 const UINT64_MAX = 2n ** 64n - 1n;
 const ZERO16 = "0".repeat(16);
 
@@ -54,10 +56,10 @@ export function parseXUID(s: string): bigint {
   return BigInt("0x" + h);
 }
 
-// ponytail: GeyserMC API only knows gamertags that have joined a Geyser server; full coverage needs Xbox Live auth.
 async function bedrockXUID(gamertag: string, get: Fetch): Promise<bigint> {
   const what = `bedrock player ${q(gamertag)}`;
-  const body = await getText(`${GEYSER}/xuid/${encodeURIComponent(gamertag)}`, what, get);
+  const g = encodeURIComponent(gamertag);
+  const body = await getBedrock(`${GEYSER}/xuid/${g}`, `${XBOX}?gt=${g}`, what, get);
   // Read the digits instead of JSON.parse: a JS number loses XUID precision above 2^53.
   const m = body.match(/"xuid"\s*:\s*(\d+)/);
   if (!m || BigInt(m[1]) === 0n) throw new Error(`${what} not found`);
@@ -66,7 +68,7 @@ async function bedrockXUID(gamertag: string, get: Fetch): Promise<bigint> {
 
 async function bedrockGamertag(xuid: bigint, get: Fetch): Promise<string> {
   const what = `bedrock xuid ${xuid}`;
-  const body = await getText(`${GEYSER}/gamertag/${xuid}`, what, get);
+  const body = await getBedrock(`${GEYSER}/gamertag/${xuid}`, `${XBOX}?xuid=${xuid}`, what, get);
   const gamertag = body && JSON.parse(body).gamertag;
   if (!gamertag) throw new Error(`${what} not found`);
   return gamertag;
@@ -101,6 +103,31 @@ function dashed(h: string): string {
 
 const q = (s: string) => JSON.stringify(s);
 
+// getBedrock asks the GeyserMC Global API, which only knows players who have joined a Geyser server,
+// and falls back to Xbox Live for the rest. Both answer in the GeyserMC shape and use 503 for "cannot resolve".
+async function getBedrock(geyserURL: string, xboxURL: string, what: string, get: Fetch): Promise<string> {
+  try {
+    return await getText(geyserURL, what, get);
+  } catch (e) {
+    if ((e as HTTPError).status !== 503) throw e;
+  }
+  try {
+    return await getText(xboxURL, what, get);
+  } catch (e) {
+    if ((e as HTTPError).status !== 503) throw e;
+    throw new Error(`${what} not in GeyserMC cache (they must join a Geyser server first)`);
+  }
+}
+
+// Plain field instead of a parameter property: `node --test` only strips erasable TypeScript syntax.
+class HTTPError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 // getText returns the body of a 200 response, or "" for Mojang's not-found 204/404; callers detect the empty value.
 async function getText(url: string, what: string, get: Fetch): Promise<string> {
   let resp: Response;
@@ -117,7 +144,7 @@ async function getText(url: string, what: string, get: Fetch): Promise<string> {
     try {
       e = JSON.parse(body);
     } catch {} // best effort: the status code alone is still reported
-    throw new Error(`${what}: HTTP ${resp.status} ${e.message ?? ""}${e.errorMessage ?? ""}`.trimEnd());
+    throw new HTTPError(`${what}: HTTP ${resp.status} ${e.message ?? ""}${e.errorMessage ?? ""}`.trimEnd(), resp.status);
   }
   return body;
 }

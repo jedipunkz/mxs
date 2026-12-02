@@ -39,7 +39,35 @@ test("run", async () => {
   ]);
   await assert.rejects(run("java", "nobody", stub(404, "")), { message: 'java player "nobody" not found' });
   await assert.rejects(run("java", "nobody", stub(204, "")), { message: 'java player "nobody" not found' });
-  await assert.rejects(run("bedrock", "x", stub(503, '{"message":"Unable to find user in our cache"}')), {
-    message: 'bedrock player "x": HTTP 503 Unable to find user in our cache',
+});
+
+// route answers by URL so the GeyserMC -> Xbox Live fallback can be stubbed per endpoint.
+const route = (routes: Record<string, [number, string]>) => async (url: string) => {
+  const [status, body] = routes[url] ?? [404, ""];
+  return new Response(body, { status });
+};
+const notCached: [number, string] = [503, '{"message":"Unable to find user in our cache"}'];
+
+test("bedrock fallback", async () => {
+  const xbox = route({
+    "https://api.geysermc.org/v2/xbox/xuid/nonon1581": notCached,
+    "/api/xbox?gt=nonon1581": [200, '{"gamertag":"nonon1581","xuid":2535400000000001}'],
+    "https://api.geysermc.org/v2/xbox/gamertag/2535400000000001": notCached,
+    "/api/xbox?xuid=2535400000000001": [200, '{"gamertag":"nonon1581","xuid":2535400000000001}'],
+  });
+  const want = [
+    ["Gamertag", "nonon1581"],
+    ["XUID(DEC)", "2535400000000001"],
+    ["XUID(HEX)", "901eed05d1001"],
+    ["Floodgate UUID", "00000000-0000-0000-0009-01eed05d1001"],
+  ];
+  assert.deepEqual(await run("bedrock", "nonon1581", xbox), want);
+  assert.deepEqual(await run("reverse", "2535400000000001", xbox), want);
+  // Function not configured (503): the cache miss is reported plainly.
+  await assert.rejects(run("bedrock", "x", route({ "https://api.geysermc.org/v2/xbox/xuid/x": notCached, "/api/xbox?gt=x": [503, ""] })), {
+    message: 'bedrock player "x" not in GeyserMC cache (they must join a Geyser server first)',
+  });
+  await assert.rejects(run("bedrock", "x", route({ "https://api.geysermc.org/v2/xbox/xuid/x": notCached })), {
+    message: 'bedrock player "x" not found',
   });
 });
