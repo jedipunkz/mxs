@@ -39,7 +39,35 @@ test("run", async () => {
   ]);
   await assert.rejects(run("java", "nobody", stub(404, "")), { message: 'java player "nobody" not found' });
   await assert.rejects(run("java", "nobody", stub(204, "")), { message: 'java player "nobody" not found' });
-  await assert.rejects(run("bedrock", "x", stub(503, '{"message":"Unable to find user in our cache"}')), {
-    message: 'bedrock player "x": HTTP 503 Unable to find user in our cache',
+});
+
+// route answers by URL so GeyserMC and PlayerDB can be stubbed separately.
+const route = (routes: Record<string, [number, string]>) => async (url: string) => {
+  const [status, body] = routes[url] ?? [404, ""];
+  return new Response(status === 204 ? null : body, { status });
+};
+
+test("playerdb fallback", async () => {
+  const notCached: [number, string] = [503, '{"message":"Unable to find user in our cache"}'];
+  const player: [number, string] = [200, '{"code":"player.found","data":{"player":{"id":"18446744073709551615","username":"nonon1581"}}}'];
+  const get = route({
+    "https://api.geysermc.org/v2/xbox/xuid/nonon1581": notCached,
+    "https://playerdb.co/api/player/xbox/nonon1581": player,
+    "https://api.geysermc.org/v2/xbox/gamertag/18446744073709551615": notCached,
+    "https://playerdb.co/api/player/xbox/18446744073709551615": player,
+    "https://api.geysermc.org/v2/xbox/xuid/busy": notCached,
+    "https://playerdb.co/api/player/xbox/busy": [429, '{"message":"Xbox Live API rate limit exceeded.","code":"xbox.rate_limited"}'],
+    "https://api.geysermc.org/v2/xbox/xuid/nobody": notCached,
   });
+  // XUID above 2^53 keeps full precision.
+  const want = [
+    ["Gamertag", "nonon1581"],
+    ["XUID(DEC)", "18446744073709551615"],
+    ["XUID(HEX)", "ffffffffffffffff"],
+    ["Floodgate UUID", "00000000-0000-0000-ffff-ffffffffffff"],
+  ];
+  assert.deepEqual(await run("bedrock", "nonon1581", get), want);
+  assert.deepEqual(await run("reverse", "18446744073709551615", get), want);
+  await assert.rejects(run("bedrock", "busy", get), { message: 'bedrock player "busy": playerdb: HTTP 429 Xbox Live API rate limit exceeded.' });
+  await assert.rejects(run("bedrock", "nobody", get), { message: 'bedrock player "nobody" not found' });
 });

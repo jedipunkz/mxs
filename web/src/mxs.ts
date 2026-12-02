@@ -3,10 +3,11 @@
 export type Line = [label: string, value: string];
 type Fetch = (url: string) => Promise<Response>;
 
-// Mojang paths are proxied same-origin (vercel.json / astro.config.mjs); GeyserMC allows CORS.
+// Mojang paths are proxied same-origin (vercel.json / astro.config.mjs); GeyserMC and PlayerDB allow CORS.
 const MOJANG_API = "/mojang/api";
 const MOJANG_SESSION = "/mojang/session";
 const GEYSER = "https://api.geysermc.org/v2/xbox";
+const PLAYERDB = "https://playerdb.co/api/player/xbox";
 const UINT64_MAX = 2n ** 64n - 1n;
 const ZERO16 = "0".repeat(16);
 
@@ -54,10 +55,17 @@ export function parseXUID(s: string): bigint {
   return BigInt("0x" + h);
 }
 
-// ponytail: GeyserMC API only knows gamertags that have joined a Geyser server; full coverage needs Xbox Live auth.
+// bedrockXUID asks the GeyserMC Global API, which only knows players who have joined a Geyser server,
+// and falls back to PlayerDB, which queries Xbox Live, for the rest.
 async function bedrockXUID(gamertag: string, get: Fetch): Promise<bigint> {
   const what = `bedrock player ${q(gamertag)}`;
-  const body = await getText(`${GEYSER}/xuid/${encodeURIComponent(gamertag)}`, what, get);
+  let body: string;
+  try {
+    body = await getText(`${GEYSER}/xuid/${encodeURIComponent(gamertag)}`, what, get);
+  } catch (e) {
+    if ((e as HTTPError).status !== 503) throw e;
+    return (await playerDB(gamertag, what, get)).xuid;
+  }
   // Read the digits instead of JSON.parse: a JS number loses XUID precision above 2^53.
   const m = body.match(/"xuid"\s*:\s*(\d+)/);
   if (!m || BigInt(m[1]) === 0n) throw new Error(`${what} not found`);
@@ -66,10 +74,28 @@ async function bedrockXUID(gamertag: string, get: Fetch): Promise<bigint> {
 
 async function bedrockGamertag(xuid: bigint, get: Fetch): Promise<string> {
   const what = `bedrock xuid ${xuid}`;
-  const body = await getText(`${GEYSER}/gamertag/${xuid}`, what, get);
+  let body: string;
+  try {
+    body = await getText(`${GEYSER}/gamertag/${xuid}`, what, get);
+  } catch (e) {
+    if ((e as HTTPError).status !== 503) throw e;
+    return (await playerDB(xuid.toString(), what, get)).gamertag;
+  }
   const gamertag = body && JSON.parse(body).gamertag;
   if (!gamertag) throw new Error(`${what} not found`);
   return gamertag;
+}
+
+// playerDB looks up an Xbox account by gamertag or XUID. Gamertags start with a letter, so the two never collide.
+// The XUID is a JSON string, so JSON.parse keeps its precision.
+async function playerDB(id: string, what: string, get: Fetch): Promise<{ gamertag: string; xuid: bigint }> {
+  // A 429 carries "Xbox Live API rate limit exceeded." in the message.
+  const body = await getText(`${PLAYERDB}/${encodeURIComponent(id)}`, `${what}: playerdb`, get);
+  const p = body ? JSON.parse(body).data?.player : undefined;
+  if (!/^\d{1,20}$/.test(p?.id ?? "") || BigInt(p.id) === 0n || BigInt(p.id) > UINT64_MAX || !p.username) {
+    throw new Error(`${what} not found`);
+  }
+  return { gamertag: p.username, xuid: BigInt(p.id) };
 }
 
 // javaProfile fetches a Mojang profile; both endpoints return {"id", "name"}.
@@ -101,6 +127,15 @@ function dashed(h: string): string {
 
 const q = (s: string) => JSON.stringify(s);
 
+// Plain field instead of a parameter property: `node --test` only strips erasable TypeScript syntax.
+class HTTPError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 // getText returns the body of a 200 response, or "" for Mojang's not-found 204/404; callers detect the empty value.
 async function getText(url: string, what: string, get: Fetch): Promise<string> {
   let resp: Response;
@@ -112,12 +147,12 @@ async function getText(url: string, what: string, get: Fetch): Promise<string> {
   if (resp.status === 204 || resp.status === 404) return "";
   const body = await resp.text();
   if (resp.status !== 200) {
-    // GeyserMC uses "message" (503 when the gamertag is not cached), Mojang uses "errorMessage".
+    // GeyserMC and PlayerDB use "message" (GeyserMC: 503 when the player is not cached), Mojang uses "errorMessage".
     let e: { message?: string; errorMessage?: string } = {};
     try {
       e = JSON.parse(body);
     } catch {} // best effort: the status code alone is still reported
-    throw new Error(`${what}: HTTP ${resp.status} ${e.message ?? ""}${e.errorMessage ?? ""}`.trimEnd());
+    throw new HTTPError(`${what}: HTTP ${resp.status} ${e.message ?? ""}${e.errorMessage ?? ""}`.trimEnd(), resp.status);
   }
   return body;
 }
