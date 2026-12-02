@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"testing"
+)
 
 func TestUUIDFormat(t *testing.T) {
 	if got, want := floodgateUUID(2535428654845283), "00000000-0000-0000-0009-01f57c534d63"; got != want {
@@ -39,5 +46,52 @@ func TestUUIDFormat(t *testing.T) {
 func TestColorize(t *testing.T) {
 	if got, want := colorize("Name: Notch\nUUID: 069a79f4"), "\x1b[38;2;118;154;79mName:\x1b[0m \x1b[1m\x1b[38;2;158;206;106mNotch\x1b[0m\n\x1b[38;2;140;115;185mUUID:\x1b[0m \x1b[1m\x1b[38;2;187;154;247m069a79f4\x1b[0m"; got != want {
 		t.Errorf("colorize = %q, want %q", got, want)
+	}
+}
+
+// fakeTransport answers each request by "host/path" with "<status> <body>" so lookups run without the network.
+type fakeTransport map[string]string
+
+func (f fakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if got := req.Header.Get("User-Agent"); got != userAgent {
+		return nil, fmt.Errorf("User-Agent = %q", got)
+	}
+	status, body, _ := strings.Cut(f[req.URL.Host+req.URL.EscapedPath()], " ")
+	code, err := strconv.Atoi(status)
+	if err != nil {
+		code = http.StatusNotFound
+	}
+	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: req}, nil
+}
+
+func TestPlayerDBFallback(t *testing.T) {
+	notCachedBody := `503 {"message":"Unable to find user in our cache"}`
+	player := `200 {"code":"player.found","data":{"player":{"id":"2535400000000001","username":"nonon1581"}}}`
+	f := fakeTransport{
+		"api.geysermc.org/v2/xbox/xuid/nonon1581":            notCachedBody,
+		"api.geysermc.org/v2/xbox/gamertag/2535400000000001": notCachedBody,
+		"playerdb.co/api/player/xbox/nonon1581":              player,
+		"playerdb.co/api/player/xbox/2535400000000001":       player,
+		"api.geysermc.org/v2/xbox/xuid/busy":                 notCachedBody,
+		"playerdb.co/api/player/xbox/busy":                   `429 {"message":"Xbox Live API rate limit exceeded.","code":"xbox.rate_limited"}`,
+		"api.geysermc.org/v2/xbox/xuid/nobody":               notCachedBody,
+	}
+	orig := client.Transport
+	client.Transport = f
+	t.Cleanup(func() { client.Transport = orig })
+
+	want := bedrockInfo("nonon1581", 2535400000000001)
+	for _, args := range [][2]string{{"bedrock", "nonon1581"}, {"reverse", "2535400000000001"}} {
+		if got, err := run(args[0], args[1]); err != nil || got != want {
+			t.Errorf("run(%s, %s) = %q, %v, want %q", args[0], args[1], got, err, want)
+		}
+	}
+	for gamertag, want := range map[string]string{
+		"busy":   `bedrock player "busy": playerdb: HTTP 429 Xbox Live API rate limit exceeded.`,
+		"nobody": `bedrock player "nobody" not found`, // PlayerDB 404
+	} {
+		if _, err := run("bedrock", gamertag); err == nil || err.Error() != want {
+			t.Errorf("run(bedrock, %s) err = %v, want %s", gamertag, err, want)
+		}
 	}
 }
